@@ -196,16 +196,50 @@ func TestConcurrentQuestions(t *testing.T) {
 	}
 }
 
-func TestProbeRefused(t *testing.T) {
-	for _, scenario := range []string{"discarded SERVFAIL", "SERVFAIL then REFUSED"} {
-		t.Run(scenario, func(t *testing.T) {
+func TestRetryReplacesAttempt(t *testing.T) {
+	// Drive both attempts directly, even when the host resolver never retries.
+	lookup := probeLookup{last: make(map[dnsQuestion]*dnsAttempt)}
+	q := dnsQuestion{"example.test.", 1, 1}
+	for i, code := range []byte{rcodeServFail, rcodeRefused} {
+		c := probeConn{lookup: &lookup, server: "ns"}
+		buf, err := dnsQuery("Example.test", uint16(i+1))
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.recordQuery(buf)
+		if a := lookup.last[q]; a == nil || a.code != noRCode {
+			t.Fatalf("attempt %d: expected a pending query, got %+v", i+1, a)
+		}
+		buf[2], buf[3] = 0x81, 0x80|code
+		c.recordReply(buf)
+		if got := lookup.last[q].code; got != code {
+			t.Fatalf("attempt %d: RCODE = %d, want %d", i+1, got, code)
+		}
+	}
+	err := &net.DNSError{Err: "server misbehaving", Name: "example.test.", Server: "ns"}
+	if got := classifyProbeError(err, lookup.last); got != "refused" {
+		t.Fatalf("reason after retry = %q, want refused", got)
+	}
+}
+
+func TestProbeFailureReasons(t *testing.T) {
+	for _, tc := range []struct {
+		domain string
+		code   byte
+		want   string
+	}{
+		{"example.test.", rcodeRefused, "refused"},
+		{".", rcodeServFail, "servfail"},
+		{".", rcodeNXDomain, "nxdomain"},
+		{".", rcodeRefused, "refused"},
+	} {
+		t.Run(tc.domain+"/"+tc.want, func(t *testing.T) {
 			server, err := net.ListenPacket("udp4", "127.0.0.1:0")
 			if err != nil {
 				t.Fatal(err)
 			}
 			defer server.Close()
 			go func() {
-				seen := make(map[uint16]bool)
 				buf := make([]byte, 1500)
 				for {
 					n, peer, err := server.ReadFrom(buf)
@@ -216,29 +250,25 @@ func TestProbeRefused(t *testing.T) {
 					if err != nil || end+4 > n {
 						continue
 					}
-					qtype := binary.BigEndian.Uint16(buf[end:])
 					reply := buf[:end+4]
-					reply[2], reply[3] = 0x81, 0x80|rcodeServFail
+					reply[2] = 0x81
 					clear(reply[10:12]) // Omit the query's EDNS record.
-					if scenario == "discarded SERVFAIL" {
+					if tc.code == rcodeRefused {
+						reply[3] = 0x80 | rcodeServFail
 						reply[0] ^= 1 // Wrong transaction ID, same question.
 						server.WriteTo(reply, peer)
 						reply[0] ^= 1
-					} else if !seen[qtype] {
-						seen[qtype] = true
-						server.WriteTo(reply, peer)
-						continue
 					}
-					reply[3] = 0x80 | rcodeRefused
+					reply[3] = 0x80 | tc.code
 					server.WriteTo(reply, peer)
 				}
 			}()
 
 			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 			defer cancel()
-			got := probe(ctx, server.LocalAddr().String(), "example.test.")
-			if got.reason != "refused" {
-				t.Fatalf("reason = %q (%v), want refused", got.reason, got.err)
+			got := probe(ctx, server.LocalAddr().String(), tc.domain)
+			if got.reason != tc.want {
+				t.Fatalf("reason = %q (%v), want %q", got.reason, got.err, tc.want)
 			}
 		})
 	}

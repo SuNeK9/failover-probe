@@ -182,6 +182,9 @@ func readQuestion(buf []byte) (dnsQuestion, bool) {
 	if off+4 > len(buf) {
 		return dnsQuestion{}, false
 	}
+	if name.Len() == 0 {
+		name.WriteByte('.') // The root has no non-empty labels.
+	}
 	return dnsQuestion{
 		name:  strings.ToLower(name.String()),
 		qtype: binary.BigEndian.Uint16(buf[off:]),
@@ -211,6 +214,11 @@ type probeConn struct {
 }
 
 func (c *probeConn) Write(buf []byte) (int, error) {
+	c.recordQuery(buf)
+	return c.UDPConn.Write(buf)
+}
+
+func (c *probeConn) recordQuery(buf []byte) {
 	c.attempt = nil
 	if q, ok := readQuestion(buf); ok {
 		c.id, c.question = binary.BigEndian.Uint16(buf), q
@@ -219,7 +227,6 @@ func (c *probeConn) Write(buf []byte) (int, error) {
 		c.lookup.last[q] = c.attempt
 		c.lookup.mu.Unlock()
 	}
-	return c.UDPConn.Write(buf)
 }
 
 func (c *probeConn) Read(buf []byte) (int, error) {
