@@ -21,7 +21,6 @@ import (
 	"sort"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 )
 
@@ -30,6 +29,7 @@ const (
 	rcodeServFail = 2
 	rcodeNXDomain = 3
 	rcodeRefused  = 5
+	noRCode       = byte(0xff)
 )
 
 // dnsQuery builds a minimal A-record query for domain.
@@ -150,23 +150,121 @@ type probeResult struct {
 	reason   string
 }
 
-// LookupHost merges distinct DNS responses into the same error. Keep one
-// bit per observed RCODE across the resolver's concurrent A and AAAA queries.
-type probeConn struct {
-	*net.UDPConn
-	rcodes *atomic.Uint32
+type dnsQuestion struct {
+	name         string
+	qtype, class uint16
 }
 
-func (c probeConn) Read(buf []byte) (int, error) {
+// The resolver sends a single question. Its name has no preceding name to
+// point to, and any EDNS records after QTYPE and QCLASS aren't part of it.
+func readQuestion(buf []byte) (dnsQuestion, bool) {
+	if len(buf) < dnsHeaderLen || binary.BigEndian.Uint16(buf[4:]) != 1 {
+		return dnsQuestion{}, false
+	}
+	var name strings.Builder
+	off := dnsHeaderLen
+	for off < len(buf) && buf[off] != 0 {
+		size := int(buf[off])
+		off++
+		if size > 63 || off+size > len(buf) || off+size >= dnsHeaderLen+255 {
+			return dnsQuestion{}, false
+		}
+		for _, b := range buf[off : off+size] {
+			if b == '.' || b >= 128 { // Go sends ASCII hostnames.
+				return dnsQuestion{}, false
+			}
+			name.WriteByte(b)
+		}
+		name.WriteByte('.')
+		off += size
+	}
+	off++ // root label
+	if off+4 > len(buf) {
+		return dnsQuestion{}, false
+	}
+	return dnsQuestion{
+		name:  strings.ToLower(name.String()),
+		qtype: binary.BigEndian.Uint16(buf[off:]),
+		class: binary.BigEndian.Uint16(buf[off+2:]),
+	}, true
+}
+
+// LookupHost may retry each question independently. A new attempt replaces
+// only its own question, even if it never receives a valid reply.
+type probeLookup struct {
+	mu   sync.Mutex
+	last map[dnsQuestion]*dnsAttempt
+}
+
+type dnsAttempt struct {
+	server string
+	code   byte
+}
+
+type probeConn struct {
+	*net.UDPConn
+	lookup   *probeLookup
+	server   string
+	id       uint16
+	question dnsQuestion
+	attempt  *dnsAttempt
+}
+
+func (c *probeConn) Write(buf []byte) (int, error) {
+	c.attempt = nil
+	if q, ok := readQuestion(buf); ok {
+		c.id, c.question = binary.BigEndian.Uint16(buf), q
+		c.attempt = &dnsAttempt{server: c.server, code: noRCode}
+		c.lookup.mu.Lock()
+		c.lookup.last[q] = c.attempt
+		c.lookup.mu.Unlock()
+	}
+	return c.UDPConn.Write(buf)
+}
+
+func (c *probeConn) Read(buf []byte) (int, error) {
 	n, err := c.UDPConn.Read(buf)
-	if code, ok := responseCode(buf[:n]); ok {
-		c.rcodes.Or(1 << code)
+	if err == nil {
+		c.recordReply(buf[:n])
 	}
 	return n, err
 }
 
+func (c *probeConn) recordReply(buf []byte) {
+	code, ok := responseCode(buf)
+	// A truncated UDP reply triggers another exchange.
+	if c.attempt == nil || !ok || binary.BigEndian.Uint16(buf) != c.id || buf[2]&0x02 != 0 {
+		return
+	}
+	if q, ok := readQuestion(buf); ok && q == c.question {
+		c.attempt.code = code
+	}
+}
+
+// Go reports SERVFAIL as temporary, but REFUSED and other "server
+// misbehaving" errors as permanent. DNSError omits QTYPE, so if both final
+// replies fit the returned error but disagree, don't guess by arrival order.
+func lookupCode(e *net.DNSError, last map[dnsQuestion]*dnsAttempt) byte {
+	name := strings.ToLower(strings.TrimSuffix(e.Name, ".")) + "."
+	code := noRCode
+	for q, c := range last {
+		if q.name != name || c.server != e.Server || c.code == noRCode {
+			continue
+		}
+		notFound := c.code == 0 || c.code == rcodeNXDomain
+		if notFound != e.IsNotFound || (c.code == rcodeServFail) != e.IsTemporary {
+			continue
+		}
+		if code != noRCode && code != c.code {
+			return noRCode
+		}
+		code = c.code
+	}
+	return code
+}
+
 // classifyProbeError keeps reason labels bounded even for unexpected errors.
-func classifyProbeError(err error, rcodes uint32) string {
+func classifyProbeError(err error, last map[dnsQuestion]*dnsAttempt) string {
 	if err == nil {
 		return ""
 	}
@@ -175,24 +273,21 @@ func classifyProbeError(err error, rcodes uint32) string {
 	}
 	msg := err.Error()
 	if e, ok := errors.AsType[*net.DNSError](err); ok {
-		if e.IsNotFound {
-			// IsNotFound also covers NOERROR with no matching records.
-			if rcodes != 0 && rcodes&(1<<rcodeNXDomain) == 0 {
-				return "other"
-			}
-			return "nxdomain"
-		}
 		msg = e.Err // Exclude the queried name and server from text matching.
-		// Go uses "server misbehaving" for several RCODEs. This text
-		// matching is best effort and may break across Go versions.
-		if msg == "server misbehaving" && rcodes != 0 {
-			if rcodes&(1<<rcodeServFail) != 0 {
+		if len(last) != 0 && (e.IsNotFound || msg == "server misbehaving") {
+			switch lookupCode(e, last) {
+			case rcodeNXDomain:
+				return "nxdomain"
+			case rcodeServFail:
 				return "servfail"
-			}
-			if rcodes&(1<<rcodeRefused) != 0 {
+			case rcodeRefused:
 				return "refused"
+			default:
+				return "other" // Includes NOERROR with no matching records.
 			}
-			return "other"
+		}
+		if e.IsNotFound {
+			return "nxdomain"
 		}
 	}
 	msg = strings.ToLower(msg)
@@ -214,8 +309,8 @@ func classifyProbeError(err error, rcodes uint32) string {
 func probe(ctx context.Context, resolver, domain string) probeResult {
 	res := probeResult{resolver: resolver}
 	start := time.Now()
-	var rcodes atomic.Uint32
-	dial := func(ctx context.Context, _, _ string) (net.Conn, error) {
+	lookup := probeLookup{last: make(map[dnsQuestion]*dnsAttempt)}
+	dial := func(ctx context.Context, _, server string) (net.Conn, error) {
 		d := net.Dialer{Timeout: 5 * time.Second}
 		addr := resolver
 		if !strings.Contains(resolver, ":") {
@@ -223,7 +318,7 @@ func probe(ctx context.Context, resolver, domain string) probeResult {
 		}
 		conn, err := d.DialContext(ctx, "udp", addr)
 		if udp, ok := conn.(*net.UDPConn); ok {
-			return probeConn{udp, &rcodes}, nil
+			return &probeConn{UDPConn: udp, lookup: &lookup, server: server}, nil
 		}
 		return conn, err
 	}
@@ -232,7 +327,7 @@ func probe(ctx context.Context, resolver, domain string) probeResult {
 	res.rtt = time.Since(start)
 	if err != nil {
 		res.err = err
-		res.reason = classifyProbeError(err, rcodes.Load())
+		res.reason = classifyProbeError(err, lookup.last)
 		return res
 	}
 	// stdlib LookupHost hides TTLs; re-ask with our own packet to read them.
@@ -240,7 +335,7 @@ func probe(ctx context.Context, resolver, domain string) probeResult {
 	ttl, err := rawTTL(resolver, domain)
 	if err != nil {
 		res.err = fmt.Errorf("ttl lookup: %w", err)
-		res.reason = classifyProbeError(err, 0)
+		res.reason = classifyProbeError(err, nil)
 		return res
 	}
 	res.ttl = ttl

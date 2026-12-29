@@ -8,6 +8,7 @@ import (
 	"net"
 	"strings"
 	"testing"
+	"time"
 )
 
 // buildQuery must produce a well-formed A query: header + labels + QTYPE/QCLASS.
@@ -100,7 +101,7 @@ func TestDNSParseErrorCodes(t *testing.T) {
 		buf := make([]byte, dnsHeaderLen)
 		buf[2], buf[3] = 0x81, 0x80|code // Response with recursion available.
 		_, err := dnsParse(buf)
-		if got := classifyProbeError(err, 0); got != want {
+		if got := classifyProbeError(err, nil); got != want {
 			t.Errorf("RCODE %d: got %q (%v), want %q", code, got, err, want)
 		}
 	}
@@ -108,28 +109,138 @@ func TestDNSParseErrorCodes(t *testing.T) {
 
 func TestClassifyProbeError(t *testing.T) {
 	for _, tc := range []struct {
-		err    error
-		rcodes uint32
-		want   string
+		err  error
+		code byte
+		want string
 	}{
-		{nil, 0, ""},
-		{&net.DNSError{IsNotFound: true}, 1 << rcodeNXDomain, "nxdomain"},
-		{&net.DNSError{IsNotFound: true}, 1 << 0, "other"}, // NOERROR with no records
-		{errors.New("lookup example.com: no such host"), 0, "nxdomain"},
-		{&net.DNSError{Err: "server misbehaving"}, 0, "servfail"},
-		{&net.DNSError{Err: "server misbehaving"}, 1 << rcodeServFail, "servfail"},
-		{&net.DNSError{Err: "server misbehaving"}, 1 << rcodeRefused, "refused"},
-		{&net.DNSError{Err: "server misbehaving"}, 1 << 4, "other"}, // NOTIMP
-		{&net.DNSError{IsTimeout: true}, 1 << rcodeRefused, "timeout"},
-		{fmt.Errorf("ttl lookup: %w", context.DeadlineExceeded), 0, "timeout"},
-		{errors.New("read udp: i/o timeout"), 0, "timeout"},
-		{errors.New("connection refused"), 0, "refused"},
-		{&net.DNSError{Name: "timeout.example", Err: "bad response"}, 0, "other"},
-		{errors.New("no A records in response"), 0, "other"},
+		{nil, noRCode, ""},
+		{&net.DNSError{IsNotFound: true}, rcodeNXDomain, "nxdomain"},
+		{&net.DNSError{IsNotFound: true}, 0, "other"}, // NOERROR with no records
+		{errors.New("lookup example.com: no such host"), noRCode, "nxdomain"},
+		{&net.DNSError{Err: "server misbehaving"}, noRCode, "servfail"},
+		{&net.DNSError{Err: "server misbehaving", IsTemporary: true}, rcodeServFail, "servfail"},
+		{&net.DNSError{Err: "server misbehaving"}, rcodeRefused, "refused"},
+		{&net.DNSError{Err: "server misbehaving"}, 4, "other"}, // NOTIMP
+		{&net.DNSError{IsTimeout: true}, rcodeRefused, "timeout"},
+		{fmt.Errorf("ttl lookup: %w", context.DeadlineExceeded), noRCode, "timeout"},
+		{errors.New("read udp: i/o timeout"), noRCode, "timeout"},
+		{errors.New("connection refused"), noRCode, "refused"},
+		{&net.DNSError{Name: "timeout.example", Err: "bad response"}, noRCode, "other"},
+		{errors.New("no A records in response"), noRCode, "other"},
 	} {
-		if got := classifyProbeError(tc.err, tc.rcodes); got != tc.want {
-			t.Errorf("classifyProbeError(%v, %#x) = %q, want %q", tc.err, tc.rcodes, got, tc.want)
+		last := make(map[dnsQuestion]*dnsAttempt)
+		if tc.code != noRCode {
+			last[dnsQuestion{".", 1, 1}] = &dnsAttempt{code: tc.code}
 		}
+		if got := classifyProbeError(tc.err, last); got != tc.want {
+			t.Errorf("classifyProbeError(%v, %d) = %q, want %q", tc.err, tc.code, got, tc.want)
+		}
+	}
+}
+
+func TestRecordReply(t *testing.T) {
+	reply, err := dnsQuery("Example.test", 0x1234)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reply[2], reply[3] = 0x81, 0x80|rcodeServFail
+	c := probeConn{
+		id:       0x1234,
+		question: dnsQuestion{"example.test.", 1, 1},
+		attempt:  &dnsAttempt{code: noRCode},
+	}
+	for name, offset := range map[string]int{
+		"ID": 0, "QDCOUNT": 5, "QNAME": dnsHeaderLen + 1,
+		"QTYPE": len(reply) - 3, "QCLASS": len(reply) - 1,
+	} {
+		reply[offset] ^= 1
+		c.recordReply(reply)
+		reply[offset] ^= 1
+		if c.attempt.code != noRCode {
+			t.Fatalf("recorded SERVFAIL with mismatched %s", name)
+		}
+	}
+	c.recordReply(reply[:len(reply)-1]) // Incomplete QCLASS.
+	reply[2] = 0x83
+	c.recordReply(reply) // Truncated UDP reply.
+	reply[2] = 0x01
+	c.recordReply(reply) // Not a response.
+	if c.attempt.code != noRCode {
+		t.Fatal("recorded an incomplete reply or a query")
+	}
+	reply[2] = 0x81
+	c.recordReply(reply) // QNAME matching is case-insensitive.
+	if c.attempt.code != rcodeServFail {
+		t.Fatal("missed matching reply")
+	}
+}
+
+func TestConcurrentQuestions(t *testing.T) {
+	last := map[dnsQuestion]*dnsAttempt{
+		{"example.test.", 1, 1}:       {server: "ns", code: rcodeServFail},
+		{"example.test.", 28, 1}:      {server: "ns", code: rcodeRefused},
+		{"example.test.local.", 1, 1}: {server: "ns", code: 4},
+	}
+	err := &net.DNSError{Err: "server misbehaving", Name: "example.test", Server: "ns"}
+	if got := classifyProbeError(err, last); got != "refused" {
+		t.Errorf("permanent error: got %q, want refused", got)
+	}
+	err.IsTemporary = true
+	if got := classifyProbeError(err, last); got != "servfail" {
+		t.Errorf("temporary error: got %q, want servfail", got)
+	}
+	err.IsTemporary = false
+	last[dnsQuestion{"example.test.", 1, 1}].code = 4 // NOTIMP is permanent too.
+	if got := classifyProbeError(err, last); got != "other" {
+		t.Errorf("indistinguishable replies: got %q, want other", got)
+	}
+}
+
+func TestProbeRefused(t *testing.T) {
+	for _, scenario := range []string{"discarded SERVFAIL", "SERVFAIL then REFUSED"} {
+		t.Run(scenario, func(t *testing.T) {
+			server, err := net.ListenPacket("udp4", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer server.Close()
+			go func() {
+				seen := make(map[uint16]bool)
+				buf := make([]byte, 1500)
+				for {
+					n, peer, err := server.ReadFrom(buf)
+					if err != nil {
+						return
+					}
+					end, err := skipDNSName(buf[:n], dnsHeaderLen)
+					if err != nil || end+4 > n {
+						continue
+					}
+					qtype := binary.BigEndian.Uint16(buf[end:])
+					reply := buf[:end+4]
+					reply[2], reply[3] = 0x81, 0x80|rcodeServFail
+					clear(reply[10:12]) // Omit the query's EDNS record.
+					if scenario == "discarded SERVFAIL" {
+						reply[0] ^= 1 // Wrong transaction ID, same question.
+						server.WriteTo(reply, peer)
+						reply[0] ^= 1
+					} else if !seen[qtype] {
+						seen[qtype] = true
+						server.WriteTo(reply, peer)
+						continue
+					}
+					reply[3] = 0x80 | rcodeRefused
+					server.WriteTo(reply, peer)
+				}
+			}()
+
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			got := probe(ctx, server.LocalAddr().String(), "example.test.")
+			if got.reason != "refused" {
+				t.Fatalf("reason = %q (%v), want refused", got.reason, got.err)
+			}
+		})
 	}
 }
 
