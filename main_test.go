@@ -1,7 +1,12 @@
 package main
 
 import (
+	"context"
 	"encoding/binary"
+	"errors"
+	"fmt"
+	"net"
+	"strings"
 	"testing"
 )
 
@@ -87,5 +92,70 @@ func TestDNSParseTruncated(t *testing.T) {
 	binary.BigEndian.PutUint16(buf[6:], 1)
 	if _, err := dnsParse(buf); err == nil {
 		t.Error("dnsParse accepted truncated RR, want error")
+	}
+}
+
+func TestDNSParseErrorCodes(t *testing.T) {
+	for code, want := range map[byte]string{2: "servfail", 3: "nxdomain", 5: "refused", 4: "other"} {
+		buf := make([]byte, dnsHeaderLen)
+		buf[2], buf[3] = 0x81, 0x80|code // Response with recursion available.
+		_, err := dnsParse(buf)
+		if got := classifyProbeError(err, 0); got != want {
+			t.Errorf("RCODE %d: got %q (%v), want %q", code, got, err, want)
+		}
+	}
+}
+
+func TestClassifyProbeError(t *testing.T) {
+	for _, tc := range []struct {
+		err    error
+		rcodes uint32
+		want   string
+	}{
+		{nil, 0, ""},
+		{&net.DNSError{IsNotFound: true}, 1 << rcodeNXDomain, "nxdomain"},
+		{&net.DNSError{IsNotFound: true}, 1 << 0, "other"}, // NOERROR with no records
+		{errors.New("lookup example.com: no such host"), 0, "nxdomain"},
+		{&net.DNSError{Err: "server misbehaving"}, 0, "servfail"},
+		{&net.DNSError{Err: "server misbehaving"}, 1 << rcodeServFail, "servfail"},
+		{&net.DNSError{Err: "server misbehaving"}, 1 << rcodeRefused, "refused"},
+		{&net.DNSError{Err: "server misbehaving"}, 1 << 4, "other"}, // NOTIMP
+		{&net.DNSError{IsTimeout: true}, 1 << rcodeRefused, "timeout"},
+		{fmt.Errorf("ttl lookup: %w", context.DeadlineExceeded), 0, "timeout"},
+		{errors.New("read udp: i/o timeout"), 0, "timeout"},
+		{errors.New("connection refused"), 0, "refused"},
+		{&net.DNSError{Name: "timeout.example", Err: "bad response"}, 0, "other"},
+		{errors.New("no A records in response"), 0, "other"},
+	} {
+		if got := classifyProbeError(tc.err, tc.rcodes); got != tc.want {
+			t.Errorf("classifyProbeError(%v, %#x) = %q, want %q", tc.err, tc.rcodes, got, tc.want)
+		}
+	}
+}
+
+func TestProbeStatus(t *testing.T) {
+	store := newMetricsStore("example.com", 0)
+	results := []probeResult{
+		{resolver: "a", err: context.DeadlineExceeded, reason: "timeout"},
+		{resolver: "b"},
+	}
+	store.update(results, "", 0)
+	metrics := strings.Join(store.lines, "\n")
+	for _, want := range []string{
+		`failover_probe_up{resolver="a"} 0 `,
+		`failover_probe_up{resolver="b"} 1 `,
+		`failover_probe_status{resolver="a",reason="timeout"} 1 `,
+	} {
+		if !strings.Contains(metrics, want) {
+			t.Errorf("missing %q in metrics:\n%s", want, metrics)
+		}
+	}
+	if strings.Count(metrics, "failover_probe_status{") != 1 {
+		t.Errorf("expected one status sample:\n%s", metrics)
+	}
+	results[0] = probeResult{resolver: "a"}
+	store.update(results, "", 0)
+	if strings.Contains(strings.Join(store.lines, "\n"), "failover_probe_status{") {
+		t.Error("status sample persisted after recovery")
 	}
 }

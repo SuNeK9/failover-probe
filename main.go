@@ -11,6 +11,7 @@ package main
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -20,10 +21,16 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
-const dnsHeaderLen = 12
+const (
+	dnsHeaderLen  = 12
+	rcodeServFail = 2
+	rcodeNXDomain = 3
+	rcodeRefused  = 5
+)
 
 // dnsQuery builds a minimal A-record query for domain.
 func dnsQuery(domain string, id uint16) ([]byte, error) {
@@ -74,10 +81,30 @@ func skipDNSName(buf []byte, off int) (int, error) {
 	}
 }
 
+// responseCode reads the four-bit RCODE from a DNS reply.
+func responseCode(buf []byte) (byte, bool) {
+	if len(buf) < dnsHeaderLen || buf[2]&0x80 == 0 {
+		return 0, false
+	}
+	return buf[3] & 0x0f, true
+}
+
 // dnsParse extracts A-record answers (IP + TTL) from a response buffer.
 func dnsParse(buf []byte) ([]answer, error) {
 	if len(buf) < dnsHeaderLen {
 		return nil, fmt.Errorf("short response (%d bytes)", len(buf))
+	}
+	// Preserve failures from the TTL query instead of reporting missing A records.
+	switch rcode, _ := responseCode(buf); rcode {
+	case 0:
+	case rcodeServFail:
+		return nil, errors.New("SERVFAIL")
+	case rcodeNXDomain:
+		return nil, errors.New("NXDOMAIN")
+	case rcodeRefused:
+		return nil, errors.New("REFUSED")
+	default:
+		return nil, fmt.Errorf("DNS response code %d", rcode)
 	}
 	qd := int(binary.BigEndian.Uint16(buf[4:]))
 	an := int(binary.BigEndian.Uint16(buf[6:]))
@@ -120,25 +147,92 @@ type probeResult struct {
 	ttl      uint32
 	rtt      time.Duration
 	err      error
+	reason   string
+}
+
+// LookupHost merges distinct DNS responses into the same error. Keep one
+// bit per observed RCODE across the resolver's concurrent A and AAAA queries.
+type probeConn struct {
+	*net.UDPConn
+	rcodes *atomic.Uint32
+}
+
+func (c probeConn) Read(buf []byte) (int, error) {
+	n, err := c.UDPConn.Read(buf)
+	if code, ok := responseCode(buf[:n]); ok {
+		c.rcodes.Or(1 << code)
+	}
+	return n, err
+}
+
+// classifyProbeError keeps reason labels bounded even for unexpected errors.
+func classifyProbeError(err error, rcodes uint32) string {
+	if err == nil {
+		return ""
+	}
+	if e, ok := errors.AsType[net.Error](err); ok && e.Timeout() {
+		return "timeout"
+	}
+	msg := err.Error()
+	if e, ok := errors.AsType[*net.DNSError](err); ok {
+		if e.IsNotFound {
+			// IsNotFound also covers NOERROR with no matching records.
+			if rcodes != 0 && rcodes&(1<<rcodeNXDomain) == 0 {
+				return "other"
+			}
+			return "nxdomain"
+		}
+		msg = e.Err // Exclude the queried name and server from text matching.
+		// Go uses "server misbehaving" for several RCODEs. This text
+		// matching is best effort and may break across Go versions.
+		if msg == "server misbehaving" && rcodes != 0 {
+			if rcodes&(1<<rcodeServFail) != 0 {
+				return "servfail"
+			}
+			if rcodes&(1<<rcodeRefused) != 0 {
+				return "refused"
+			}
+			return "other"
+		}
+	}
+	msg = strings.ToLower(msg)
+	switch {
+	case strings.HasSuffix(msg, "nxdomain"), strings.HasSuffix(msg, "no such host"):
+		return "nxdomain"
+	case strings.HasSuffix(msg, "servfail"), strings.HasSuffix(msg, "server misbehaving"):
+		return "servfail"
+	case strings.HasSuffix(msg, "timeout"), strings.HasSuffix(msg, "timed out"):
+		return "timeout"
+	case strings.HasSuffix(msg, "refused"):
+		return "refused"
+	default:
+		return "other"
+	}
 }
 
 // probe queries one resolver (host:port or bare IP) for domain's A records.
 func probe(ctx context.Context, resolver, domain string) probeResult {
 	res := probeResult{resolver: resolver}
 	start := time.Now()
+	var rcodes atomic.Uint32
 	dial := func(ctx context.Context, _, _ string) (net.Conn, error) {
 		d := net.Dialer{Timeout: 5 * time.Second}
 		addr := resolver
 		if !strings.Contains(resolver, ":") {
 			addr = net.JoinHostPort(resolver, "53")
 		}
-		return d.DialContext(ctx, "udp", addr)
+		conn, err := d.DialContext(ctx, "udp", addr)
+		if udp, ok := conn.(*net.UDPConn); ok {
+			return probeConn{udp, &rcodes}, nil
+		}
+		return conn, err
 	}
 	r := &net.Resolver{PreferGo: true, Dial: dial}
 	ips, err := r.LookupHost(ctx, domain)
 	res.rtt = time.Since(start)
 	if err != nil {
 		res.err = err
+		res.reason = classifyProbeError(err, rcodes.Load())
 		return res
 	}
 	// stdlib LookupHost hides TTLs; re-ask with our own packet to read them.
@@ -146,6 +240,7 @@ func probe(ctx context.Context, resolver, domain string) probeResult {
 	ttl, err := rawTTL(resolver, domain)
 	if err != nil {
 		res.err = fmt.Errorf("ttl lookup: %w", err)
+		res.reason = classifyProbeError(err, 0)
 		return res
 	}
 	res.ttl = ttl
@@ -229,6 +324,12 @@ func (m *metricsStore) update(results []probeResult, expected string, detectionI
 			v = 1
 		}
 		fmt.Fprintf(&b, "failover_probe_up{resolver=%q} %d %d\n", r.resolver, v, ts)
+	}
+	fmt.Fprintf(&b, "# HELP failover_probe_status Reason for the latest probe failure, omitted on success.\n# TYPE failover_probe_status gauge\n")
+	for _, r := range results {
+		if r.err != nil {
+			fmt.Fprintf(&b, "failover_probe_status{resolver=%q,reason=%q} 1 %d\n", r.resolver, r.reason, ts)
+		}
 	}
 	div := 0
 	for _, r := range results {
