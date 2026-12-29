@@ -1,0 +1,12 @@
+# Binary
+failover-probe
+failover-probe.exe
+
+# Test artifacts
+*.test
+*.out
+
+# OS / editors
+.DS_Store
+.vscode/
+.idea/

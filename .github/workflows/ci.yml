@@ -1,0 +1,32 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Test
+        run: go test -count=1 -v ./...
+
+      - name: Build
+        run: go build -o failover-probe .
+
+      - name: Smoke test (one-shot probe against a public domain)
+        run: ./failover-probe -domain github.com -resolvers 8.8.8.8,1.1.1.1 -once
